@@ -12,6 +12,7 @@ APP = (Path(__file__).resolve().parents[1] / "index.html").read_text()
 DRIVE_FIXTURE = """
     async function gas(action, options={}) {
       window.qaCalls.push(action);
+      if(window.qaOverride) return window.qaOverride(action,options);
       if(action === "listProjects") {
         if(window.qaList === "offline") throw new Error("Offline");
         const row = {projectId:"qa-drive",projectName:"검토 현장",revision:4,updatedAt:"2026-10-12T00:00:00Z"};
@@ -45,6 +46,15 @@ class BriefingTests(unittest.TestCase):
         if cloud:
             self.assertEqual(APP.count("function gas(action,options={}){"), 1)
             source = APP.replace("function gas(action,options={}){", DRIVE_FIXTURE)
+            source = source.replace("    uStartProjectLibrary();", """
+                window.qa = {
+                    hydrateDriveMedia, resolveSrc, materializeDriveRefs, loadDrive, saveDrive,
+                    get project(){return project}, get dirty(){return dirty},
+                    setDirty, listProjects, uGetDriveSyncState, uReadSyncedProject,
+                    uReadDriveProjectForOpen
+                };
+                uStartProjectLibrary();
+            """)
             self.context.add_init_script("""
                 window.qaList='listed'; window.qaCalls=[];
                 const url='https://script.google.com/macros/s/QA/exec';
@@ -110,6 +120,95 @@ class BriefingTests(unittest.TestCase):
         self.assertEqual(page.evaluate("qaCalls.slice("+str(count)+")"), [])
         page.locator("#uPresentProjects").click()
         expect(card).to_have_attribute("data-library-source", "cached")
+
+    def synced_page(self):
+        self.serve(cloud=True)
+        page = self.page()
+        expect(page.locator("#uLibraryGrid article")).to_contain_text("전체 자료 동기화됨")
+        return page
+
+    def test_reject_another_project_and_an_older_revision(self):
+        page = self.synced_page()
+        for response in [
+            {"projectId": "other", "revision": 6},
+            {"projectId": "qa-drive", "revision": 3},
+        ]:
+            state = page.evaluate("""async response=>{
+                const previous=qa.project;
+                window.qaOverride=async action=>action==="listProjects"
+                    ? {projects:[{projectId:"qa-drive",projectName:"검토 현장",revision:5}]}
+                    : {project:response,revision:response.revision};
+                await qa.listProjects();
+                const opened=await qa.loadDrive("qa-drive");
+                return [opened,qa.project===previous];
+            }""", response)
+            self.assertEqual(state, [False, True])
+            page.wait_for_function("qa.uGetDriveSyncState().status==='error'")
+            self.assertEqual(page.evaluate("qa.uReadSyncedProject('qa-drive').then(p=>p.revision)"), 4)
+
+    def test_same_revision_with_newer_timestamp_bypasses_cache(self):
+        page = self.synced_page()
+        state = page.evaluate("""async ()=>{
+            const fresh={projectId:"qa-drive",revision:4,projectName:"갱신본",updatedAt:"2026-10-13T00:00:00Z"};
+            window.qaOverride=async action=>action==="listProjects"?{projects:[fresh]}:
+                {project:{...fresh,updatedAt:"2026-10-12T23:59:59Z"}};
+            await qa.listProjects();
+            const opened=await qa.uReadDriveProjectForOpen("qa-drive");
+            return opened.result.project.projectName;
+        }""")
+        self.assertEqual(state,"갱신본")
+
+    def test_unconfirmed_save_keeps_edit_and_original_revision(self):
+        page = self.synced_page()
+        self.assertTrue(page.evaluate("qa.loadDrive('qa-drive')"))
+        for response in [{}, {"projectId": "wrong", "revision": 5}, {"revision": 4}]:
+            state = page.evaluate("""async response=>{
+                window.qaOverride=async action=>{
+                    if(action!=="updateProject")throw new Error(action);
+                    return response;
+                };
+                qa.project.projectName="보존할 수정";qa.setDirty();
+                const saved = await qa.saveDrive();
+                return [saved,qa.dirty,qa.project.revision,qa.project.projectName];
+            }""", response)
+            self.assertEqual(state, [False, True, 4, "보존할 수정"])
+        state = page.evaluate("""async ()=>{
+            window.qaOverride=async ()=>({projectId:"qa-drive",revision:5});
+            return [await qa.saveDrive(),qa.dirty,qa.project.revision];
+        }""")
+        self.assertEqual(state, [True, False, 5])
+
+    def test_media_isolated_by_project_and_drive_for_render_and_backup(self):
+        page = self.synced_page()
+        images = page.evaluate("""async ()=>{
+            const results=[],source="drive://same-key";
+            window.qaOverride=async (action, options)=>{
+                if(action!=="batchDownloadMedia")throw new Error(action);
+                const value=options.projectId + document.querySelector("#gasUrl").value.split("/").at(-2);
+                return {items:[{mediaId:"same-key",base64:btoa(value),mimeType:"image/png"}]};
+            };
+            for(const [id,server] of [["one","QA"],["two","QA"],["two","QB"]]){
+                const endpoint='https://script.google.com/macros/s/'+server+'/exec';
+                document.querySelector("#gasUrl").value=endpoint;
+                qa.project.projectId=id;
+                qa.project._driveEndpoint=endpoint;
+                await qa.hydrateDriveMedia(source,id);
+                const copy=qa.materializeDriveRefs({projectId:id,_driveEndpoint:endpoint,source});
+                results.push([qa.resolveSrc(source),copy.source].map(url=>atob(url.split(",")[1])));
+            }
+            return results;
+        }""")
+        self.assertEqual(images, [["oneQA"]*2,["twoQA"]*2,["twoQB"]*2])
+
+    def test_deferred_download_cannot_supply_a_different_image(self):
+        page = self.synced_page()
+        state = page.evaluate("""async ()=>{
+            window.qaOverride=async action=>action==="batchDownloadMedia"
+                ? {deferred:["expected"]} : {mediaId:"different",base64:btoa("unrelated")};
+            const missing=await qa.hydrateDriveMedia("drive://expected");
+            return [missing,qa.resolveSrc("drive://expected"),qa.resolveSrc("drive://different")];
+        }""")
+        self.assertEqual(state,[["expected"],"",""])
 
     def test_tab_moves_focus_and_wide_view_has_its_own_shortcut(self):
         self.serve()
