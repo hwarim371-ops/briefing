@@ -222,6 +222,39 @@ class BriefingTests(unittest.TestCase):
         page.keyboard.press("Alt+Shift+f")
         self.assertTrue(page.locator("body").evaluate("b=>b.classList.contains('u-focus-workspace')"))
 
+    def test_phone_gallery_presentation_and_save_controls_fit(self):
+        self.serve(cloud=True)
+        page = self.page()
+        page.set_viewport_size({"width": 390, "height": 844})
+        card = page.locator("#uLibraryGrid article")
+        expect(card).to_contain_text("검토 현장")
+        search = page.locator("#uLibrarySearch")
+        search.fill("없는 현장")
+        expect(page.locator(".u-library-empty")).to_contain_text("검색 결과")
+        search.clear()
+        card.locator("button[data-library-open]").click()
+        expect(page.locator("#uLibrary")).to_be_hidden()
+        page.locator("#uPresentCategories").click()
+        expect(page.locator("#uSpatialNav")).to_be_visible()
+        # The app rotates the stage in portrait. In either orientation the
+        # expanded navigation and the slide must occupy disjoint rectangles.
+        for width, height in [(390, 844), (844, 390)]:
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_function("""() => {
+              const slide = document.querySelector('#uCanvasViewport').getBoundingClientRect();
+              return slide.width > 100 && slide.height > 100 &&
+                ['#uSpatialNav', '.u-presentation-nav'].every(selector => {
+                  const bar = document.querySelector(selector).getBoundingClientRect();
+                  return bar.bottom <= slide.top + 1 || bar.top >= slide.bottom - 1 ||
+                    bar.right <= slide.left + 1 || bar.left >= slide.right - 1;
+                });
+            }""", timeout=3000)
+        page.locator("#uPresentExit").click()
+        for width, height in [(844, 390), (390, 844), (320, 568)]:
+            page.set_viewport_size({"width": width, "height": height})
+            for control in ["#uSaveProject", "#uExportPdf", "#uExportPpt"]:
+                expect(page.locator(control)).to_be_in_viewport(ratio=0.99)
+
 
 if __name__ == "__main__":
     unittest.main()
